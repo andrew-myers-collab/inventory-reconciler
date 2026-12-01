@@ -1,5 +1,7 @@
 # inventory-reconciler
 
+[![ci](https://github.com/andrew-myers-collab/inventory-reconciler/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/inventory-reconciler/actions/workflows/ci.yml)
+
 Warehouse and ERP stock files drift apart because of timing, double-posted adjustments, and unit-of-measure (UoM) errors. This tool loads both exports into SQLite, compares them per item, warehouse, and lot, and explains each difference with a fixed rule order. It reads files only. It never writes to any system.
 
 ## Quick start
