@@ -10,18 +10,19 @@ Python 3.12 or newer. No dependencies.
 
 ```
 python -m inventory_reconciler demo
-python -m inventory_reconciler generate-sample --out data
+python -m inventory_reconciler demo --extended
+python -m inventory_reconciler generate-sample --out data [--extended]
 python -m unittest discover -s tests -t .
 ```
 
-`demo` writes everything to `./demo_out`. It exits with code 1 because the sample data contains planted problems.
+`demo` writes everything to `./demo_out`. It exits with code 1 because the sample data contains planted problems. `demo --extended` also turns on the four options in the section "Optional features" and prints the extra lines. It exits with code 1 as well.
 
 To reconcile your own files:
 
 ```
 python -m inventory_reconciler reconcile --wms-stock wms_stock.csv --erp-stock erp_stock.csv \
   --wms-adj wms_adj.csv --erp-adj erp_adj.csv --uom uom_factors.csv --out out \
-  [--pct-tol 0.005] [--abs-tol 1] [--skew-hours 6] [--grace-hours 24] [--format md|csv|json|all]
+  [--pct-tol 0.005] [--abs-tol 1] [--skew-hours 6] [--grace-hours 24] [--format md|csv|json|all]   [--alias alias.csv] [--cost cost.csv] [--tol-file tol_overrides.csv] [--lot-rollup]
 ```
 
 Output in `--out`: `recon.db`, `report.md`, `findings.csv`, `findings.json`. Exit codes: 0 = clean, 1 = at least one UNEXPLAINED drift, REC001, REC002, or a high or medium finding, 2 = input error (message on stderr as `error: <text>`).
@@ -65,6 +66,16 @@ Files written:
 exit code 1
 ```
 
+Output of `python -m inventory_reconciler demo --extended` (new lines only; the sample files then hold extra rows with their own planted keys, listed under `extended` in `planted.json`):
+
+```
+REC011  Item alias applied               2
+REC012  No cost row                      1
+REC013  Re-lot suspected                 2
+
+Value: total 2539.63, explained 99.25, pending 20.50, unexplained 135.63 USD
+```
+
 ## Input files
 
 UTF-8 CSV with a header. Timestamps are ISO 8601 UTC.
@@ -77,11 +88,13 @@ UTF-8 CSV with a header. Timestamps are ISO 8601 UTC.
 | erp_adj.csv | txn_id, item, warehouse, lot, qty_delta, uom, reason_code, posted_at, ref |
 | uom_factors.csv | item, uom, base_per_uom |
 
+Optional files: `alias.csv` (alias, item, source), `cost.csv` (item, unit_cost_base, currency), and `tol_overrides.csv` (item, pct_tol, abs_tol). See "Optional features".
+
 The key is item, warehouse, and lot. Item and warehouse are trimmed and upper-cased. Lot is trimmed. A blank lot is a valid key. Rows with the same key in one stock file are summed after conversion.
 
 ## Rules
 
-The tool runs the rules in this order: REC010, REC001, REC002, REC009, REC004, REC005, REC006, REC007, REC003, REC008.
+The tool runs the rules in this order: REC010, REC001, REC002, REC009, REC004, REC005, REC006, REC007, REC003, REC008, then REC011, REC013, and REC012 when their option is on. REC011 to REC013 appear in the rule table only when their option is on.
 
 | Rule | Name | Severity | Fires when |
 |---|---|---|---|
@@ -95,8 +108,31 @@ The tool runs the rules in this order: REC010, REC001, REC002, REC009, REC004, R
 | REC008 | As-of skew | low | The latest as_of of the two stock files differs by more than `--skew-hours` |
 | REC009 | Negative on hand | medium | Either system shows a negative quantity |
 | REC010 | Unknown UoM | medium | A stock row has a UoM other than EA and no factor row. The row is excluded |
+| REC011 | Item alias applied | info | `--alias` only. An alias changed the item code of a stock or adjustment row. One finding per canonical key, for example `alias DEMO-1001-OLD applied on WMS` |
+| REC012 | No cost row | low | `--cost` only. An item has a REC001, REC002, REC003, or REC005 finding and no cost row. One per item. Its value stays blank and is left out of the totals |
+| REC013 | Re-lot suspected | medium | `--lot-rollup` only. See "Optional features". Status RELOT_SUSPECTED |
 
 REC003 explanation: `explained = (WMS double-post surplus - ERP double-post surplus) + unmatched WMS deltas - unmatched ERP deltas`. `residual = drift - explained`. The status is EXPLAINED when the residual is inside tolerance and an adjustment contributed. It is EXPLAINED_PENDING when only PENDING adjustments contributed. Otherwise it is UNEXPLAINED. The waterfall in the report splits total absolute drift of REC003 keys by status. REC005 keys are not in it.
+
+## Optional features
+
+With no option, the output is the same as before: same columns, same report, same rule table, same exit codes. New columns, lines, and rules appear only when you use an option. Quantity and money math use `decimal.Decimal`. Money shows with 2 decimals, half up. Stored values stay exact.
+
+### Item alias table: `--alias alias.csv`
+
+Columns: `alias,item,source`. `source` is `wms`, `erp`, or `both`. A blank source means `both`. Before the key is built, the trimmed and upper-cased item code is replaced by `item` when it matches an alias for that side. The tool applies this to stock rows and adjustment rows. It matches only the pairs in the file. There is no fuzzy logic, and only one level. Rows that share a key after the alias are summed. REC011 (info) fires once per canonical key. These cases exit with code 2: an alias that is also the `item` of a row (a chain), the same alias and side with two different items, a blank `alias` or `item`, and a bad `source`.
+
+### Cost and value of drift: `--cost cost.csv`
+
+Columns: `item,unit_cost_base,currency`. The `currency` column is optional. When present, it must be the same on all rows. `unit_cost_base` is 0 or more per base unit (EA). A negative cost, a bad number, or a mixed currency exits with code 2. Value is `abs(drift) * unit_cost_base` for REC003 and REC005, and `abs(qty) * unit_cost_base` for REC001 and REC002. Example: drift 20 at cost 2.5 gives 50.00. Drift 12 at cost 0.125 gives 1.50. `findings.csv` and `findings.json` get the columns `unit_cost` and `value`. The summary and `report.md` get a `Value:` line. Its total covers REC001, REC002, REC003, and REC005. The explained, pending, and unexplained parts cover REC003 only. The top 5 UNEXPLAINED list sorts by value, then by key. The database `finding` table gets the same two columns with exact values.
+
+### Re-lot detection: `--lot-rollup`
+
+The tool groups keys by item and warehouse. It takes the keys with REC001, REC002, or an UNEXPLAINED REC003. It sums `w - e` over all keys of the group (a missing side counts as 0). REC013 (medium) fires once per group when at least two of those keys have drifts of opposite sign and `abs(sum)` is inside tolerance. Tolerance is the normal tolerance on the group totals. Example: item X in W1, WMS L01 100 and L02 20, ERP L01 60 and L02 60. The drifts are +40 and -40, the sum is 0, tolerance is 1, and REC013 fires. The lot-level findings stay. REC013 is medium, so it counts for exit code 1.
+
+### Per-item tolerance: `--tol-file tol_overrides.csv`
+
+Columns: `item,pct_tol,abs_tol`. A blank cell keeps the global value. For a listed item the tolerance is `max(abs_tol_i, ceil(pct_tol_i * max(abs(w), abs(e))))`. The adjustment match uses the same value. The REC003 and REC005 messages of that item end with `(item tolerance)`. A bad or negative number exits with code 2. In code, `tolerance(w, e, params, item=None)` keeps its 3-argument form.
 
 ## Tolerance and UoM notes
 
@@ -116,11 +152,12 @@ REC003 explanation: `explained = (WMS double-post surplus - ERP double-post surp
 
 ## Limits
 
-- No fuzzy item matching. Keys must match after trim and upper-case.
-- No lot genealogy, cost, valuation, or currency.
+- No fuzzy item matching. Keys must match after trim and upper-case, or through a pair in the alias file (one level, no chains).
+- No lot genealogy. `--lot-rollup` only flags lot drifts that cancel inside one item and warehouse. It does not trace lots.
+- Cost is one unit cost per item in one currency. There is no currency conversion, no cost by warehouse, and no cost by lot. Values are not accounting values.
 - Stock `as_of` is one value per file (the latest row). Rows in the same file do not need the same value.
 - The grace window uses the earlier of the two file `as_of` values.
 - The tool checks stock files. It makes no claim of compliance with any rule or standard.
-- Unit tests cover the rules on small fixtures and the planted sample. The tool has not been run on real exports.
+- Unit tests cover the rules on small fixtures and the planted sample. The tool has still not run on real exports.
 
 All data is synthetic.

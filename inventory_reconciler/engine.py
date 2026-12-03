@@ -2,10 +2,10 @@
 import os
 import sqlite3
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 
-from .loader import load_adj, load_stock, load_uom
+from .loader import load_adj, load_alias, load_cost, load_stock, load_tol, load_uom
 
 RULE_NAMES = {
     "REC001": "WMS only",
@@ -18,8 +18,14 @@ RULE_NAMES = {
     "REC008": "As-of skew",
     "REC009": "Negative on hand",
     "REC010": "Unknown UoM",
+    "REC011": "Item alias applied",
+    "REC012": "No cost row",
+    "REC013": "Re-lot suspected",
 }
 BLOCKING = ("high", "medium")
+BASE_FIELDS = ["rule", "name", "severity", "item", "warehouse", "lot", "status",
+               "wms_qty", "erp_qty", "drift", "explained", "residual", "message"]
+VALUE_RULES = ("REC001", "REC002", "REC003", "REC005")
 
 
 @dataclass
@@ -28,12 +34,24 @@ class Params:
     abs_tol: Decimal = Decimal("1")
     skew_hours: Decimal = Decimal("6")
     grace_hours: Decimal = Decimal("24")
+    lot_rollup: bool = False
+    tol_overrides: dict = field(default_factory=dict)   # item -> (pct or None, abs or None)
 
 
-def tolerance(w, e, params):
+def tolerance(w, e, params, item=None):
     """Tolerance in base units: the larger of abs_tol and the rounded-up percent."""
+    pct, absolute = params.pct_tol, params.abs_tol
+    over = params.tol_overrides.get(item) if item else None
+    if over:
+        pct = pct if over[0] is None else over[0]
+        absolute = absolute if over[1] is None else over[1]
     top = max(abs(w or Decimal(0)), abs(e or Decimal(0)))
-    return max(params.abs_tol, (params.pct_tol * top).to_integral_value(ROUND_CEILING))
+    return max(absolute, (pct * top).to_integral_value(ROUND_CEILING))
+
+
+def money(value):
+    """Money with 2 decimals, half up."""
+    return "" if value is None else format(value.quantize(Decimal("0.01"), ROUND_HALF_UP), "f")
 
 
 def severity(d, w, e):
@@ -115,10 +133,19 @@ def reconcile(paths, out_dir, params=None):
     paths: dict with wms_stock, erp_stock, wms_adj, erp_adj, uom.
     """
     params = params or Params()
-    stock = {"wms": load_stock(paths["wms_stock"], "sku"),
-             "erp": load_stock(paths["erp_stock"], "item")}
-    adj = {"wms": load_adj(paths["wms_adj"], "adj_id", "sku", "reason"),
-           "erp": load_adj(paths["erp_adj"], "txn_id", "item", "reason_code")}
+    alias = load_alias(paths["alias"]) if paths.get("alias") else None
+    cost_map, currency = load_cost(paths["cost"]) if paths.get("cost") else (None, "")
+    if paths.get("tol_overrides"):
+        params = replace(params, tol_overrides={**params.tol_overrides,
+                                                **load_tol(paths["tol_overrides"])})
+
+    def side(s):
+        return alias[s] if alias else None
+
+    stock = {"wms": load_stock(paths["wms_stock"], "sku", side("wms")),
+             "erp": load_stock(paths["erp_stock"], "item", side("erp"))}
+    adj = {"wms": load_adj(paths["wms_adj"], "adj_id", "sku", "reason", side("wms")),
+           "erp": load_adj(paths["erp_adj"], "txn_id", "item", "reason_code", side("erp"))}
     uom_rows = load_uom(paths["uom"])
     factors = {(i, u): f for i, u, f in uom_rows}
     item_factors = defaultdict(list)
@@ -189,7 +216,7 @@ def reconcile(paths, out_dir, params=None):
             "wu": set(wu.split("|")) if wu else set(),
             "eu": set(eu.split("|")) if eu else set(),
             "rules": [], "status": "", "tol": None, "drift": None,
-            "explained": None, "residual": None,
+            "explained": None, "residual": None, "value": None,
         }
 
     # REC010: unknown UoM, once per key.
@@ -199,7 +226,8 @@ def reconcile(paths, out_dir, params=None):
     # REC001, REC002, REC009, REC004, REC005 per key.
     for k, rec in keys.items():
         w, e = rec["w"], rec["e"]
-        rec["tol"] = tolerance(w, e, params)
+        rec["tol"] = tolerance(w, e, params, k[0])
+        note = " (item tolerance)" if k[0] in params.tol_overrides else ""
         tol = rec["tol"]
         if w is not None and e is None and w != 0:
             add("REC001", "high", k, "Key is in WMS only", w=w)
@@ -226,7 +254,7 @@ def reconcile(paths, out_dir, params=None):
                 if abs(w * f - e) <= tol or abs(w - e * f) <= tol:
                     rec["scale"] = True
                     add("REC005", "high", k,
-                        f"Quantities match after a factor of {show(f)}",
+                        f"Quantities match after a factor of {show(f)}{note}",
                         w=w, e=e, d=d)
                     rec["rules"].append("REC005")
                     break
@@ -267,7 +295,7 @@ def reconcile(paths, out_dir, params=None):
             if r["excluded"]:
                 continue
             k = r["key"]
-            tol = keys[k]["tol"] if k in keys else params.abs_tol
+            tol = keys[k]["tol"] if k in keys else tolerance(None, None, params, k[0])
             if any(abs(r["base"] - o) <= tol for o in index.get((k, _eff_ref(r)), [])):
                 r["status"] = "MATCHED"
                 continue
@@ -307,7 +335,8 @@ def reconcile(paths, out_dir, params=None):
             status = "UNEXPLAINED"
         rec.update(status=status, explained=explained, residual=residual)
         add("REC003", severity(d, w, e), k,
-            f"WMS {show(w)} vs ERP {show(e)}, drift {show(d)}, residual {show(residual)}",
+            f"WMS {show(w)} vs ERP {show(e)}, drift {show(d)}, residual {show(residual)}"
+            + (" (item tolerance)" if k[0] in params.tol_overrides else ""),
             status=status, w=w, e=e, d=d, explained=explained, residual=residual)
         rec["rules"].append("REC003")
 
@@ -317,6 +346,78 @@ def reconcile(paths, out_dir, params=None):
         if hours > params.skew_hours:
             add("REC008", "low", None,
                 f"Stock files differ by {show(hours)} h (limit {show(params.skew_hours)} h)")
+
+    active = list(RULE_NAMES)[:10]
+
+    # REC011: alias applied, once per canonical key.
+    if alias:
+        active.append("REC011")
+        applied = defaultdict(list)
+        for s in ("wms", "erp"):
+            for r in stock[s] + adj[s]:
+                text = f"alias {r['alias_from']} applied on {s.upper()}"
+                if r["alias_from"] and text not in applied[r["key"]]:
+                    applied[r["key"]].append(text)
+        for k in sorted(applied):
+            add("REC011", "info", k, "; ".join(applied[k]))
+
+    # REC013: lot drifts that cancel inside one item and warehouse.
+    if params.lot_rollup:
+        active.append("REC013")
+        groups = defaultdict(list)
+        for k, rec in keys.items():
+            groups[(k[0], k[1])].append(rec)
+        zero = Decimal(0)
+        for (item, wh), recs in sorted(groups.items()):
+            hits = [(r["key"][2], (r["w"] or zero) - (r["e"] or zero))
+                    for r in recs
+                    if "REC001" in r["rules"] or "REC002" in r["rules"]
+                    or r["status"] == "UNEXPLAINED"]
+            net = sum(((r["w"] or zero) - (r["e"] or zero) for r in recs), zero)
+            sum_w = sum((r["w"] or zero for r in recs), zero)
+            sum_e = sum((r["e"] or zero for r in recs), zero)
+            if (any(d > 0 for _, d in hits) and any(d < 0 for _, d in hits)
+                    and abs(net) <= tolerance(sum_w, sum_e, params, item)):
+                lots = ", ".join(f"{lot or '-'} {'+' if d > 0 else ''}{show(d)}"
+                                 for lot, d in hits)
+                add("REC013", "medium", (item, wh, ""),
+                    f"Lot drifts net to {show(net)} in the group: {lots}",
+                    status="RELOT_SUSPECTED")
+
+    # Cost and value of drift (REC012).
+    cost = None
+    if cost_map is not None:
+        active.append("REC012")
+        missing = set()
+        values = []
+        for f in findings:
+            if f["rule"] not in VALUE_RULES:
+                continue
+            unit = cost_map.get(f["item"])
+            if unit is None:
+                missing.add(f["item"])
+                f["unit_cost"] = f["value"] = ""
+                continue
+            qty = {"REC001": f["wms_qty"], "REC002": f["erp_qty"]}.get(f["rule"], f["drift"])
+            value = abs(Decimal(qty)) * unit
+            f["unit_cost"], f["value"] = exact(unit), exact(value)
+            values.append(value)
+            if f["rule"] == "REC003":
+                keys[(f["item"], f["warehouse"], f["lot"])]["value"] = value
+        for item in sorted(missing):
+            add("REC012", "low", (item, "", ""),
+                "No cost row for this item; value left out of the totals")
+        for f in findings:
+            f.setdefault("unit_cost", "")
+            f.setdefault("value", "")
+        part = {"EXPLAINED": Decimal(0), "EXPLAINED_PENDING": Decimal(0),
+                "UNEXPLAINED": Decimal(0)}
+        for f in findings:
+            if f["rule"] == "REC003" and f["value"]:
+                part[f["status"]] += Decimal(f["value"])
+        cost = {"currency": currency, "total": sum(values, Decimal(0)),
+                "explained": part["EXPLAINED"], "pending": part["EXPLAINED_PENDING"],
+                "unexplained": part["UNEXPLAINED"]}
 
     # Save results back to SQLite.
     for s in ("wms", "erp"):
@@ -328,9 +429,13 @@ def reconcile(paths, out_dir, params=None):
     order = list(RULE_NAMES)
     findings.sort(key=lambda f: (order.index(f["rule"]), f["item"], f["warehouse"], f["lot"],
                                  f["message"]))
+    cols = BASE_FIELDS + (["unit_cost", "value"] if cost else [])
+    if cost:
+        db.execute("ALTER TABLE finding ADD COLUMN unit_cost")
+        db.execute("ALTER TABLE finding ADD COLUMN value")
     db.executemany(
-        "INSERT INTO finding VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [tuple(f.values()) for f in findings])
+        f"INSERT INTO finding VALUES ({','.join('?' * len(cols))})",
+        [tuple(f[c] for c in cols) for f in findings])
     db.executemany(
         "UPDATE key_compare SET tol=?, drift=?, status=?, rules=? "
         "WHERE item=? AND warehouse=? AND lot=?",
@@ -357,4 +462,5 @@ def reconcile(paths, out_dir, params=None):
         "waterfall": wf, "exit_code": 1 if blocking else 0,
         "asof": asof, "params": params, "db_path": db_path,
         "warehouses": sorted({k[1] for k in keys}),
+        "active_rules": active, "cost": cost,
     }
