@@ -11,7 +11,7 @@ OLD_ERP = "2026-02-27T15:00:00Z"
 PENDING = "2026-03-02T00:00:00Z"   # 6 h before the earlier as_of
 
 
-def generate(out_dir, seed=42):
+def generate(out_dir, seed=42, extended=False):
     rng = random.Random(seed)
     keys = [(f"DEMO-{1001 + i}", w, lot)
             for i in range(50) for w in ("W1", "W2") for lot in ("L01", "L02")]
@@ -93,6 +93,25 @@ def generate(out_dir, seed=42):
     for k in take(2):                         # REC009
         stock(k, -3, "EA", -3, "EA")
 
+    if extended:
+        # Extra rows use item codes DEMO-2001 and up. They never touch the base keys.
+        wms += [["DEMO-2001-OLD", "W1", "L01", 40, "EA", WMS_ASOF],      # alias on WMS
+                ["DEMO-2002", "W1", "L01", 25, "EA", WMS_ASOF],          # alias on ERP
+                ["DEMO-2010", "W1", "L01", 100, "EA", WMS_ASOF],         # drift, no cost row
+                ["DEMO-2020", "W1", "L01", 1000, "EA", WMS_ASOF],        # tolerance widened
+                ["DEMO-2021", "W1", "L01", 100, "EA", WMS_ASOF],         # tolerance narrowed
+                ["DEMO-2030", "W1", "L01", 100, "EA", WMS_ASOF],         # re-lot pair
+                ["DEMO-2030", "W1", "L02", 20, "EA", WMS_ASOF],
+                ["DEMO-2031", "W1", "L01", 50, "EA", WMS_ASOF]]          # REC001 + REC002 pair
+        erp += [["DEMO-2001", "W1", "L01", 40, "EA", ERP_ASOF],
+                ["DEMO-2002-LEGACY", "W1", "L01", 25, "EA", ERP_ASOF],
+                ["DEMO-2010", "W1", "L01", 80, "EA", ERP_ASOF],
+                ["DEMO-2020", "W1", "L01", 1010, "EA", ERP_ASOF],
+                ["DEMO-2021", "W1", "L01", 101, "EA", ERP_ASOF],
+                ["DEMO-2030", "W1", "L01", 60, "EA", ERP_ASOF],
+                ["DEMO-2030", "W1", "L02", 60, "EA", ERP_ASOF],
+                ["DEMO-2031", "W1", "L02", 50, "EA", ERP_ASOF]]
+
     os.makedirs(out_dir, exist_ok=True)
 
     def write(name, header, rows):
@@ -110,12 +129,29 @@ def generate(out_dir, seed=42):
     write("uom_factors.csv", ["item", "uom", "base_per_uom"],
           [[f"DEMO-{1001 + i}", "CS", 12] for i in range(50)])
 
+    if extended:
+        write("alias.csv", ["alias", "item", "source"],
+              [["DEMO-2001-OLD", "DEMO-2001", "wms"], ["DEMO-2002-LEGACY", "DEMO-2002", "erp"]])
+        costs = [[f"DEMO-{1001 + i}", f"{(1 + i % 9) * 0.25}", "USD"] for i in range(50)]
+        costs += [[f"DEMO-{n}", "0.125", "USD"]
+                  for n in (2001, 2002, 2020, 2021, 2030, 2031)]   # none for DEMO-2010
+        write("cost.csv", ["item", "unit_cost_base", "currency"], costs)
+        write("tol_overrides.csv", ["item", "pct_tol", "abs_tol"],
+              [["DEMO-2020", "0.02", ""], ["DEMO-2021", "0", "0"]])
+
     planted = {
         "seed": seed,
         "rules": {"REC001": 6, "REC002": 4, "REC003": 19, "REC004": 5, "REC005": 4,
                   "REC006": 5, "REC007": 4, "REC008": 1, "REC009": 2, "REC010": 3},
         "statuses": {"UNEXPLAINED": 8, "EXPLAINED": 9, "EXPLAINED_PENDING": 2},
     }
+    if extended:
+        # Counts added by the extra rows when all four options are on.
+        planted["extended"] = {
+            "rules": {"REC001": 1, "REC002": 1, "REC003": 4, "REC011": 2,
+                      "REC012": 1, "REC013": 2},
+            "statuses": {"UNEXPLAINED": 4},
+        }
     with open(os.path.join(out_dir, "planted.json"), "w", encoding="utf-8") as f:
         json.dump(planted, f, indent=2)
     return planted
