@@ -161,3 +161,7 @@ Columns: `item,pct_tol,abs_tol`. A blank cell keeps the global value. For a list
 - Unit tests cover the rules on small fixtures and the planted sample. The tool has still not run on real exports.
 
 All data is synthetic.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
